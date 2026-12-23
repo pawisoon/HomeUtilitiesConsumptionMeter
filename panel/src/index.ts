@@ -21,6 +21,7 @@ import { type UtilityId, enabledUtilities, isUtilityId } from "./utilities";
 import { MESSAGES, langOf } from "./messages";
 import { loginPage } from "./login";
 import { backfillDemo, tickDemo } from "./demo";
+import { dongleState, heartbeat, pruneResets, requestRestart } from "./dongle";
 
 const isDemo = (env: Env) => env.DEMO === "1";
 
@@ -160,6 +161,22 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
   if (path === "/api/ingest" && request.method === "POST") return handleIngest(request, env);
 
+  // The demo has no reader and no dongle, so for it these do not exist.
+  const isDongleRoute = path === "/api/agent/heartbeat" || path.startsWith("/api/dongle");
+  if (isDongleRoute && isDemo(env)) return json({ error: "not found" }, 404);
+
+  if (path === "/api/agent/heartbeat" && request.method === "POST") {
+    if (!(await isValidIngestToken(request, env))) return json({ error: "unauthorized" }, 401);
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return json({ error: "invalid json" }, 400);
+    }
+    const answer = await heartbeat(env, body);
+    return json(answer.body, answer.status);
+  }
+
   // Demo only: invent history. Guarded by the ingest token as well, since it
   // is heavy enough to be run once, locally, and the result imported.
   if (path === "/api/demo/backfill" && request.method === "POST") {
@@ -184,7 +201,14 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
       time_zone: settings.zone,
       language: langOf(env.LANGUAGE),
       demo: isDemo(env),
+      dongle: !isDemo(env),
     });
+  }
+
+  if (path === "/api/dongle" && request.method === "GET") return json(await dongleState(env));
+  if (path === "/api/dongle/restart" && request.method === "POST") {
+    const answer = await requestRestart(env);
+    return json(answer.body, answer.status);
   }
 
   if (path === "/api/summary") return json(await buildSummary(env, utility, settings));
@@ -306,5 +330,6 @@ export default {
     }
     const cutoff = Math.floor(Date.now() / 1000) - 86_400;
     await env.DB.prepare("DELETE FROM login_attempts WHERE ts < ?").bind(cutoff).run();
+    if (!isDemo(env)) await pruneResets(env);
   },
 };

@@ -40,6 +40,31 @@ Response:
 {"inserted": 1, "recomputed": 2}
 ```
 
+## Reporting the dongle
+
+```
+POST /api/agent/heartbeat
+Authorization: Bearer <INGEST_TOKEN>
+Content-Type: application/json
+
+{"usb_present": true, "meters": {"water": {"failures": 0, "last": "2026-09-10T06:03:00Z", "problem": null}}}
+```
+
+The reader sends this every minute. Two optional fields carry restarts:
+`last_reset` repeats the reader's latest one, `{"at", "source", "method", "ok",
+"detail"}`, and `ack` answers a restart the panel asked for, `{"id", "ok",
+"method", "detail"}`.
+
+The response is the only way the panel can reach the reader, and a restart is
+the only thing it can ask for. Each request is handed out once:
+
+```json
+{"command": {"id": 5, "action": "restart"}}
+```
+
+`command` is `null` when nothing is waiting. The demo answers 404 here and on
+the two dongle endpoints below.
+
 ## Reading data
 
 All of these need the session cookie from `POST /api/login`.
@@ -52,6 +77,7 @@ All of these need the session cookie from `POST /api/login`.
 | `GET /api/hours?u=<utility>&from=&to=` | One row per local hour. |
 | `GET /api/series?u=<utility>&g=week\|month\|all` | Roll-ups for the longer chart tabs. |
 | `GET /api/occupancy?from=&to=` | Household size per day. |
+| `GET /api/dongle` | Last report from the reader, whether it is online, the restart in progress and the last finished one. |
 
 ## Writing
 
@@ -59,6 +85,9 @@ All of these need the session cookie from `POST /api/login`.
 | --- | --- |
 | `PUT /api/occupancy` | `{"date": "2026-09-10", "persons": 4}`. Rebuilds per-person figures for that day onward, for every utility. |
 | `DELETE /api/readings?test=1&u=<utility>` | Removes rows marked `is_test` for that utility and rebuilds. |
+| `POST /api/dongle/restart` | Queues a restart of the dongle's USB port and returns 202. 409 when one is already under way or the reader is offline, 429 within two minutes of the last one. |
+
+A queued restart that the reader does not collect within ten minutes is dropped.
 
 ## Login
 

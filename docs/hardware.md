@@ -34,14 +34,47 @@ feeds an ADS-B receiver, put the service name in `SDR_SHARED_SERVICES` and the
 reader will stop it, take its reading, and start it again. That costs the feed
 about ten seconds per hour. A second dongle avoids the interruption entirely.
 
-RTL2832U sticks sometimes hang after long hours on air and drop off the USB
-bus. The kernel log shows `device descriptor read/64, error -110` followed by
-`unable to enumerate USB device`, and only unplugging the stick brings it back.
-The reader checks for the dongle before every read and sends a Telegram alert
-on the first failure, then a second message once readings resume. Heat is the
-usual cause, so an extension cable that moves the stick away from the computer,
-a stick-on heatsink, or a metal-cased dongle like the RTL-SDR Blog v3 or v4 all
-make it rarer.
+### When the dongle hangs
+
+RTL2832U sticks sometimes hang after long hours on air. Some stay listed on USB
+and stop receiving. Others drop off the bus, and the kernel log shows `device
+descriptor read/64, error -110` followed by `unable to enumerate USB device`.
+Heat is the usual cause, so an extension cable that moves the stick away from
+the computer, a stick-on heatsink, or a metal-cased dongle like the RTL-SDR Blog
+v3 or v4 all make it rarer.
+
+The reader restarts the dongle's USB port by itself after two failed readings in
+a row, and as soon as it notices the dongle is missing from USB. The button on
+the panel does the same. Each restart goes through these steps and stops at the
+first one after which the dongle delivers radio samples again:
+
+| Step | What it does | Cuts the power |
+| --- | --- | --- |
+| `usbreset` | Asks a stick that is still listed to reset. | no |
+| `uhubctl` | Switches the USB port off for five seconds. | yes, if the hub can |
+| `controller` | Restarts the whole USB controller. Off by default, because everything else on it disconnects too. | no |
+
+A stick that dropped off with `error -110` usually needs its power cut, which
+leaves `uhubctl`. Raspberry Pi boards and some external hubs can switch port
+power, while many PCs cannot. Some hubs accept the command and leave the power
+on. To see what yours reports:
+
+```bash
+sudo uhubctl
+```
+
+If the dongle's port is not in the list, the restart will not revive a stick
+that dropped off the bus. Two ways out: put the dongle in a hub from the
+[uhubctl compatibility list](https://github.com/mvp/uhubctl#compatible-usb-hubs),
+or set `DONGLE_RESET_CMD` in `config.env` to a command that switches a smart plug
+feeding a powered hub.
+
+After a restart that did not help, the wait before the next automatic one
+doubles, from ten minutes up to six hours. The panel shows which step ran last
+and whether it helped. Telegram alerts work as before, but a restart that fixes
+the problem within the same reading sends none. All settings are in
+[config.env.example](../agent/config/config.env.example), and
+`RESET_AFTER_FAILURES=0` leaves only the button.
 
 ## After a system upgrade
 
