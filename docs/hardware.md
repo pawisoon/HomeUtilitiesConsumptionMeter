@@ -2,7 +2,7 @@
 
 ## The reader machine
 
-Any Linux box that stays on. Mine is an Ubuntu 24.04 mini PC that also feeds
+Any Linux box that stays on. Mine is an Ubuntu 26.04 mini PC that also feeds
 flight data, but a Raspberry Pi 3 or newer is plenty. The reader wakes once an
 hour, listens for a few seconds and goes back to sleep, so the load is close to
 nothing.
@@ -42,6 +42,34 @@ on the first failure, then a second message once readings resume. Heat is the
 usual cause, so an extension cable that moves the stick away from the computer,
 a stick-on heatsink, or a metal-cased dongle like the RTL-SDR Blog v3 or v4 all
 make it rarer.
+
+## After a system upgrade
+
+`wmbusmeters` and `rtl_wmbus` are built on your machine rather than installed as
+packages, so a release upgrade such as Ubuntu 24.04 to 26.04 does not update
+them. It can remove a library they were built against, and then every read
+fails until they are rebuilt. The Telegram alert says that `wmbusmeters` stopped
+working, and `/var/log/home-utilities.log` has the error:
+
+```
+error while loading shared libraries: libxml2.so.2: cannot open shared object file
+```
+
+To see what is missing:
+
+```bash
+ldd "$(command -v wmbusmeters)" "$(command -v rtl_wmbus)" | grep "not found"
+```
+
+Running the installer again from the `agent` directory rebuilds whatever can no
+longer start, and leaves working tools alone:
+
+```bash
+sudo ./install.sh --deps
+```
+
+Your configuration is kept. If the dongle also feeds an ADS-B receiver you built
+yourself, check that one too, because it depends on the same radio library.
 
 ## Radio: gas
 
