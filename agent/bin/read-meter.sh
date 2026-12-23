@@ -94,6 +94,7 @@ Wyjmij dongle z portu, odczekaj 5 sekund i włóż go z powrotem."
 fi
 
 OUT=$(mktemp -t wmbus.XXXXXX)
+ERR=$(mktemp -t wmbus-err.XXXXXX)
 LISTENER=""
 
 cleanup() {
@@ -107,7 +108,7 @@ cleanup() {
   pkill -f rtl_sdr 2>/dev/null
   pkill -f rtl_wmbus 2>/dev/null
   pkill -x wmbusmeters 2>/dev/null
-  rm -f "$OUT"
+  rm -f "$OUT" "$ERR"
 
   if [ -n "$SDR_SHARED_SERVICES" ]; then
     log "starting $SDR_SHARED_SERVICES"
@@ -128,19 +129,44 @@ fi
 
 log "listening for $METER_ID, up to ${READ_TIMEOUT}s"
 setsid wmbusmeters --format=json --listento="$LINK_MODES" rtlwmbus \
-  "$UTILITY" "$DRIVER" "$METER_ID" "$METER_KEY" >"$OUT" 2>/dev/null &
+  "$UTILITY" "$DRIVER" "$METER_ID" "$METER_KEY" >"$OUT" 2>"$ERR" &
 LISTENER=$!
 
 # Poll rather than wait: the listener would otherwise keep the radio, and the
 # feed it displaced, busy for the full timeout after the frame arrived.
 JSON=""
 WAITED=0
+CRASHED=""
 while [ "$WAITED" -lt "$READ_TIMEOUT" ]; do
+  # Look at the process before the output, so a frame written just before it
+  # quit still counts.
+  kill -0 "$LISTENER" 2>/dev/null || CRASHED=1
   JSON=$(grep -m1 "\"id\":\"$METER_ID\"" "$OUT" 2>/dev/null)
   [ -n "$JSON" ] && break
+  [ -n "$CRASHED" ] && break
   sleep 1
   WAITED=$((WAITED + 1))
 done
+
+# The listener runs until it is killed. If it quit by itself the software is
+# broken, typically by a system upgrade that removed a library it was built
+# against, and advice about antennas would send someone the wrong way.
+# Status 143 is different: something stopped it, usually another meter's read
+# cleaning up after itself, so that counts as an ordinary missed read.
+code=0
+if [ -z "$JSON" ] && [ -n "$CRASHED" ]; then
+  wait "$LISTENER"
+  code=$?
+fi
+if [ "$code" -eq 143 ]; then
+  log "wmbusmeters was stopped by another process"
+elif [ -z "$JSON" ] && [ -n "$CRASHED" ]; then
+  reason=$(grep -v '^[[:space:]]*$' "$ERR" | tail -n 1 | cut -c1-300)
+  log "wmbusmeters quit with status $code: ${reason:-no error message}"
+  alert reader "Program odczytujący liczniki (wmbusmeters) przestał działać, więc odczyty są wstrzymane. To błąd oprogramowania, a nie anteny ani dongle'a.
+Błąd: ${reason:-brak komunikatu, kod $code}"
+  exit 1
+fi
 
 # A single silent hour happens. Several in a row mean the antenna, the dongle
 # or the meter has a problem worth telling someone about.
@@ -148,6 +174,8 @@ if [ -z "$JSON" ]; then
   n=$(( $(cat "$MISSES" 2>/dev/null || echo 0) + 1 ))
   echo "$n" > "$MISSES"
   log "no telegram received (miss $n)"
+  # Whatever the radio tools complained about, for example a wrong key.
+  tail -n 5 "$ERR" | while IFS= read -r line; do log "  wmbusmeters: $line"; done
   if [ "$n" -ge "$ALERT_AFTER_MISSES" ]; then
     alert signal "Brak sygnału z licznika od ${n} odczytów z rzędu. Dongle jest podłączony, ale nic nie odbiera.
 Sprawdź, czy antena jest wpięta, i czy dongle nie jest gorący."

@@ -22,6 +22,15 @@ fi
 
 say() { printf '\n== %s\n' "$*"; }
 
+# Present and able to start. A release upgrade can remove a library that a
+# locally built tool needs, which leaves the file in place but useless.
+usable() {
+  local path libs
+  path=$(command -v "$1") || return 1
+  libs=$(ldd "$path" 2>/dev/null) || return 0   # not a dynamic binary
+  [[ "$libs" != *"not found"* ]]
+}
+
 if [ "${1:-}" = "--deps" ]; then
   say "Installing packages"
   apt-get update -qq
@@ -38,7 +47,7 @@ blacklist rtl2832_sdr
 BLACKLIST
   modprobe -r dvb_usb_rtl28xxu rtl2832_sdr rtl2832 rtl2830 2>/dev/null || true
 
-  if ! command -v rtl_wmbus >/dev/null; then
+  if ! usable rtl_wmbus; then
     say "Building rtl_wmbus"
     tmp=$(mktemp -d)
     git clone -q --depth 1 https://github.com/xaelsouth/rtl-wmbus.git "$tmp/rtl-wmbus"
@@ -47,7 +56,7 @@ BLACKLIST
     rm -rf "$tmp"
   fi
 
-  if ! command -v wmbusmeters >/dev/null; then
+  if ! usable wmbusmeters; then
     say "Building wmbusmeters"
     tmp=$(mktemp -d)
     git clone -q --depth 1 https://github.com/wmbusmeters/wmbusmeters.git "$tmp/wmbusmeters"
@@ -59,15 +68,18 @@ fi
 say "Checking the tools are present"
 missing=0
 for tool in rtl_sdr rtl_wmbus wmbusmeters python3 curl; do
-  if command -v "$tool" >/dev/null; then
+  if usable "$tool"; then
     printf '  %-12s %s\n' "$tool" "$(command -v "$tool")"
+  elif command -v "$tool" >/dev/null; then
+    printf '  %-12s BROKEN, a library it needs is gone\n' "$tool"
+    missing=1
   else
     printf '  %-12s MISSING\n' "$tool"
     missing=1
   fi
 done
 if [ "$missing" -eq 1 ]; then
-  echo "Install the missing tools, or re-run with --deps." >&2
+  echo "Install or rebuild the tools above, or re-run with --deps." >&2
   exit 1
 fi
 
