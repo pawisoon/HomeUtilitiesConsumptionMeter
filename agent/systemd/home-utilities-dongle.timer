@@ -1,0 +1,9 @@
+[Unit]
+Description=Minutely check of the radio dongle
+
+[Timer]
+OnCalendar=*-*-* *:*:00 UTC
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

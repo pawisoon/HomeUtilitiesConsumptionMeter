@@ -20,6 +20,8 @@ fi
 ETC="${HOME_UTILITIES_ETC:-/etc/home-utilities}"
 VAR="${HOME_UTILITIES_VAR:-/var/lib/home-utilities}/$UTILITY"
 LOG="${HOME_UTILITIES_LOG:-/var/log/home-utilities.log}"
+LOCK="${HOME_UTILITIES_LOCK:-/run/lock/home-utilities-dongle.lock}"
+BIN=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # shellcheck source=/dev/null
 source "$ETC/config.env"
@@ -35,10 +37,13 @@ READ_TIMEOUT="${READ_TIMEOUT:-120}"
 UNIT="${UNIT:-m³}"
 SDR_SHARED_SERVICES="${SDR_SHARED_SERVICES:-}"
 ALERT_AFTER_MISSES="${ALERT_AFTER_MISSES:-3}"
+RESET_AFTER_FAILURES="${RESET_AFTER_FAILURES:-2}"
 TZ_NAME="${TIME_ZONE:-Europe/Warsaw}"
 
 STATE="$VAR/alert.state"     # "ok", or "<reason> <epoch of first failure>"
 MISSES="$VAR/misses"         # consecutive reads with no frame from the meter
+FAILURES="$VAR/failures"     # consecutive runs without a reading, whatever the cause
+ATTEMPTS="${VAR%/*}/dongle/attempts"   # kept by reset-dongle.sh
 
 mkdir -p "$VAR"
 log() { echo "$(date -Iseconds) [$UTILITY] $*" >> "$LOG"; }
@@ -71,6 +76,9 @@ recovered() {
   local total="$1" current
   current=$(cat "$STATE" 2>/dev/null || echo ok)
   echo 0 > "$MISSES"
+  echo 0 > "$FAILURES"
+  # The radio works, so the next restart need not wait longer than usual.
+  [ -f "$ATTEMPTS" ] && echo "$(cut -d' ' -f1 "$ATTEMPTS") 0" > "$ATTEMPTS"
   [ "$current" = "ok" ] && return 0
   echo ok > "$STATE"
   telegram "✅ ${METER_LABEL}
@@ -80,40 +88,78 @@ $(stamp)"
   log "recovery sent"
 }
 
-# An RTL2832U stick that hangs drops off the bus entirely. Checking first gives
-# a precise alert, and avoids stopping the shared services for a radio that is
-# not there to take over from them.
+# Every exit without a reading goes through here.
+failed() {
+  echo "$FAILED_RUNS" > "$FAILURES"
+  exit 1
+}
+FAILED_RUNS=$(( $(cat "$FAILURES" 2>/dev/null || echo 0) + 1 ))   # if this one fails too
+
+# One radio: other meters and dongle restarts wait their turn. A lock that is
+# still taken after ten minutes belongs to something stuck, and reading anyway
+# beats going silent because of it.
+exec 9>"$LOCK"
+flock -w 600 9 || log "the radio lock is stuck, reading anyway"
+
 # Capture first: "lsusb | grep -q" under pipefail fails at random, because grep
 # exits on the first match and lsusb dies writing the rest of its output.
-USB_DEVICES=$(lsusb 2>/dev/null)
-if ! grep -qiE "0bda:283[28]" <<<"$USB_DEVICES"; then
+dongle_present() {
+  local devices
+  devices=$(lsusb 2>/dev/null)
+  grep -qiE "0bda:283[28]" <<<"$devices"
+}
+
+SERVICES_HELD=""
+RESET_TRIED=""
+
+# True when the dongle was restarted and works, so listening again makes sense.
+restart_dongle() {
+  [ "$RESET_AFTER_FAILURES" -gt 0 ] && [ -z "$RESET_TRIED" ] || return 1
+  RESET_TRIED=1
+  log "restarting the dongle: $1"
+  DONGLE_LOCK_HELD=1 DONGLE_SERVICES_HELD="$SERVICES_HELD" "$BIN/reset-dongle.sh" auto
+}
+
+# An RTL2832U stick that hangs drops off the bus entirely. Checking first gives
+# a precise alert, and avoids stopping the shared services for a radio that is
+# not there to take over from them. There is no doubt about the cause here, so
+# the restart does not wait for a second failure.
+if ! dongle_present; then
   log "dongle not detected on USB"
-  alert usb "Odbiornik radiowy (dongle RTL-SDR) nie jest widoczny na USB, więc odczyty są wstrzymane.
+  if ! restart_dongle "not on USB"; then
+    alert usb "Odbiornik radiowy (dongle RTL-SDR) nie jest widoczny na USB, więc odczyty są wstrzymane.
 Wyjmij dongle z portu, odczekaj 5 sekund i włóż go z powrotem."
-  exit 1
+    failed
+  fi
 fi
 
 OUT=$(mktemp -t wmbus.XXXXXX)
 ERR=$(mktemp -t wmbus-err.XXXXXX)
 LISTENER=""
 
-cleanup() {
+stop_listener() {
   # Kill the whole listener process group: wmbusmeters plus the rtl_sdr and
   # rtl_wmbus processes it spawned through a shell.
   if [ -n "$LISTENER" ]; then
+    disown "$LISTENER" 2>/dev/null   # or bash reports the kill in the journal
     kill -TERM -- "-$LISTENER" 2>/dev/null
     sleep 1
     kill -KILL -- "-$LISTENER" 2>/dev/null
+    LISTENER=""
   fi
   pkill -f rtl_sdr 2>/dev/null
   pkill -f rtl_wmbus 2>/dev/null
   pkill -x wmbusmeters 2>/dev/null
+}
+
+cleanup() {
+  stop_listener
   rm -f "$OUT" "$ERR"
 
   if [ -n "$SDR_SHARED_SERVICES" ]; then
     log "starting $SDR_SHARED_SERVICES"
     # shellcheck disable=SC2086
-    systemctl start $SDR_SHARED_SERVICES || true
+    systemctl start $SDR_SHARED_SERVICES 9>&- || true
   fi
 }
 trap cleanup EXIT
@@ -126,46 +172,68 @@ if [ -n "$SDR_SHARED_SERVICES" ]; then
   systemctl stop $SDR_SHARED_SERVICES || true
   sleep 2
 fi
+SERVICES_HELD=1
 
-log "listening for $METER_ID, up to ${READ_TIMEOUT}s"
-setsid wmbusmeters --format=json --listento="$LINK_MODES" rtlwmbus \
-  "$UTILITY" "$DRIVER" "$METER_ID" "$METER_KEY" >"$OUT" 2>"$ERR" &
-LISTENER=$!
-
-# Poll rather than wait: the listener would otherwise keep the radio, and the
-# feed it displaced, busy for the full timeout after the frame arrived.
+# Sets JSON when the meter was heard. Otherwise QUIT holds the exit status of a
+# listener that stopped by itself, or stays empty if it ran and heard nothing.
 JSON=""
 WAITED=0
-CRASHED=""
-while [ "$WAITED" -lt "$READ_TIMEOUT" ]; do
-  # Look at the process before the output, so a frame written just before it
-  # quit still counts.
-  kill -0 "$LISTENER" 2>/dev/null || CRASHED=1
-  JSON=$(grep -m1 "\"id\":\"$METER_ID\"" "$OUT" 2>/dev/null)
-  [ -n "$JSON" ] && break
-  [ -n "$CRASHED" ] && break
-  sleep 1
-  WAITED=$((WAITED + 1))
-done
+QUIT=""
+listen() {
+  local crashed=""
+  JSON=""
+  WAITED=0
+  QUIT=""
 
-# The listener runs until it is killed. If it quit by itself the software is
-# broken, typically by a system upgrade that removed a library it was built
-# against, and advice about antennas would send someone the wrong way.
-# Status 143 is different: something stopped it, usually another meter's read
-# cleaning up after itself, so that counts as an ordinary missed read.
-code=0
-if [ -z "$JSON" ] && [ -n "$CRASHED" ]; then
-  wait "$LISTENER"
-  code=$?
+  log "listening for $METER_ID, up to ${READ_TIMEOUT}s"
+  # Without the lock (9>&-), or a listener that outlives us would keep it.
+  setsid wmbusmeters --format=json --listento="$LINK_MODES" rtlwmbus \
+    "$UTILITY" "$DRIVER" "$METER_ID" "$METER_KEY" >"$OUT" 2>"$ERR" 9>&- &
+  LISTENER=$!
+
+  # Poll rather than wait: the listener would otherwise keep the radio, and the
+  # feed it displaced, busy for the full timeout after the frame arrived.
+  while [ "$WAITED" -lt "$READ_TIMEOUT" ]; do
+    # Look at the process before the output, so a frame written just before it
+    # quit still counts.
+    kill -0 "$LISTENER" 2>/dev/null || crashed=1
+    JSON=$(grep -m1 "\"id\":\"$METER_ID\"" "$OUT" 2>/dev/null)
+    [ -n "$JSON" ] && return 0
+    [ -n "$crashed" ] && break
+    sleep 1
+    WAITED=$((WAITED + 1))
+  done
+
+  # The listener runs until it is killed. If it quit by itself the software is
+  # broken, typically by a system upgrade that removed a library it was built
+  # against, and advice about antennas would send someone the wrong way.
+  # Status 143 is different: something stopped it, so that counts as an
+  # ordinary missed read.
+  if [ -n "$crashed" ]; then
+    wait "$LISTENER"
+    QUIT=$?
+    if [ "$QUIT" -eq 143 ]; then
+      log "wmbusmeters was stopped by another process"
+      QUIT=""
+    fi
+  fi
+  return 1
+}
+
+# 126 and 127 mean the program could not start at all, which no USB restart
+# cures. Any other failure may be a dongle that is listed on USB but hung.
+if ! listen && [ "$FAILED_RUNS" -ge "$RESET_AFTER_FAILURES" ] &&
+  [ "$QUIT" != 126 ] && [ "$QUIT" != 127 ]; then
+  stop_listener
+  restart_dongle "$FAILED_RUNS failed reads in a row" && listen
 fi
-if [ "$code" -eq 143 ]; then
-  log "wmbusmeters was stopped by another process"
-elif [ -z "$JSON" ] && [ -n "$CRASHED" ]; then
+
+if [ -z "$JSON" ] && [ -n "$QUIT" ]; then
   reason=$(grep -v '^[[:space:]]*$' "$ERR" | tail -n 1 | cut -c1-300)
-  log "wmbusmeters quit with status $code: ${reason:-no error message}"
+  log "wmbusmeters quit with status $QUIT: ${reason:-no error message}"
   alert reader "Program odczytujący liczniki (wmbusmeters) przestał działać, więc odczyty są wstrzymane. To błąd oprogramowania, a nie anteny ani dongle'a.
-Błąd: ${reason:-brak komunikatu, kod $code}"
-  exit 1
+Błąd: ${reason:-brak komunikatu, kod $QUIT}"
+  failed
 fi
 
 # A single silent hour happens. Several in a row mean the antenna, the dongle
@@ -180,7 +248,7 @@ if [ -z "$JSON" ]; then
     alert signal "Brak sygnału z licznika od ${n} odczytów z rzędu. Dongle jest podłączony, ale nic nie odbiera.
 Sprawdź, czy antena jest wpięta, i czy dongle nie jest gorący."
   fi
-  exit 1
+  failed
 fi
 
 log "reading after ${WAITED}s: $JSON"

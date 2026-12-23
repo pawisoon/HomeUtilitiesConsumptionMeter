@@ -48,6 +48,9 @@ project reads the counter every hour and does the subtraction, so you get:
   and plurals following whichever one is picked
 - one Telegram message a morning with the last 24 hours, and an alert the hour
   a reading fails because the dongle vanished or the meter went quiet
+- the state of the radio dongle on the panel, with a button that restarts its
+  USB port. After two failed readings in a row, or when the dongle drops off
+  USB, that happens without anyone pressing it
 
 Everything sits behind one shared password. There are no accounts to manage,
 which matters when the people using it are my family.
@@ -162,7 +165,13 @@ against the serial printed on your own meter. Copy the driver name and id into
 /opt/home-utilities/bin/read-meter.sh water
 systemctl enable --now home-utilities-read@water.timer
 systemctl enable --now home-utilities-report.timer
+systemctl enable --now home-utilities-dongle.timer
 ```
+
+The last one reports the dongle to the panel every minute and collects restarts
+asked for there. What a restart can and cannot fix, and how to find out whether
+your USB port can switch its power, is in
+[docs/hardware.md](docs/hardware.md#when-the-dongle-hangs).
 
 With one dongle and more than one meter, give each meter its own minute so they
 do not fight over the radio. The timer template fires at three minutes past the
@@ -213,6 +222,28 @@ npx wrangler d1 execute utilities-db --remote --file=migrations/0002-fix-per-per
 
 Waiting also works. Every day row is derived from the raw readings, and the
 nightly job rebuilds the last 45 days.
+
+## Upgrading to the dongle card
+
+Two new tables, then the panel, then the agent:
+
+```bash
+cd panel
+npx wrangler d1 execute utilities-db --remote --file=migrations/0003-dongle.sql
+npm run deploy
+```
+
+On the Linux machine, from the `agent` directory:
+
+```bash
+sudo apt-get install -y usbutils uhubctl
+sudo ./install.sh
+sudo systemctl enable --now home-utilities-dongle.timer
+```
+
+Your `config.env` is left alone, so the new settings run on their defaults until
+you copy them from
+[config.env.example](agent/config/config.env.example).
 
 ## Repository layout
 

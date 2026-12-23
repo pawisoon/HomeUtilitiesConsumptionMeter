@@ -1,0 +1,12 @@
+[Unit]
+Description=Report the radio dongle to the panel and restart it when needed
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/home-utilities/bin/dongle-watch.sh
+# Resetting USB devices needs root.
+User=root
+# One line per minute saying this started and finished helps nobody. The
+# scripts write what matters to /var/log/home-utilities.log.
+LogLevelMax=notice

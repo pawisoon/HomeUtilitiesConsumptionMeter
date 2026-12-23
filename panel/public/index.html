@@ -29,6 +29,7 @@
   </div>
   <div class="top-right">
     <p class="reading" id="lastReading" data-i18n="loading">wczytuję…</p>
+    <a class="reading-warn" id="dongleWarn" href="#dongle" hidden></a>
     <div class="controls">
       <button class="ghost" id="logout" type="button" data-i18n="logout">Wyloguj</button>
       <button class="theme" id="theme" type="button" data-i18n-aria="themeToggle">🌙</button>
@@ -123,6 +124,16 @@
   <section class="card reveal" style="--d:340ms">
     <h2 data-i18n="holidaysTitle">Święta w liczbach</h2>
     <div class="holidays" id="holidayList"><p class="empty" data-i18n="collecting">Zbieram dane…</p></div>
+  </section>
+
+  <!-- The radio receiver behind every reading. The demo has none and hides this. -->
+  <section class="card" id="dongle" hidden>
+    <h2 data-i18n="dongleTitle">Odbiornik radiowy</h2>
+    <p class="dongle-state" id="dongleState" role="status"></p>
+    <p class="dongle-hint" id="dongleHint"></p>
+    <dl class="facts" id="dongleFacts"></dl>
+    <button class="ghost" id="dongleRestart" type="button" data-i18n="dongleRestart">Zrestartuj port USB</button>
+    <p class="dongle-note" id="dongleNote" role="status"></p>
   </section>
 </main>
 

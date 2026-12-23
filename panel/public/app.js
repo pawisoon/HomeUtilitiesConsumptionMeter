@@ -658,6 +658,111 @@ async function renderHolidays() {
   }
 }
 
+/* ---------------- radio dongle ---------------- */
+
+let dongle = null;
+let dongleTimer = null;
+
+/** State of the receiver as [key, look]; the key also names its texts. */
+function dongleCondition(d) {
+  // A restart keeps the reader too busy to report, so it is checked first.
+  if (d.active) return [d.active.status === "running" ? "dongleRunning" : "donglePending", "busy"];
+  if (!d.seen_at) return ["dongleNever", ""];
+  if (!d.online) return ["dongleOffline", "bad"];
+  if (!d.usb_present) return ["dongleMissing", "bad"];
+  const meters = Object.values(d.meters);
+  if (meters.some((m) => m.problem === "reader")) return ["dongleReader", "bad"];
+  // One silent hour happens and means nothing yet.
+  if (meters.some((m) => m.failures >= 2)) return ["dongleSilent", "bad"];
+  return ["dongleOk", "ok"];
+}
+
+/** "14:03", or "12 gru, 14:03" when it was not today. */
+function momentLabel(ts) {
+  const day = localDay(ts);
+  return day === todayISO() ? localTime(ts) : `${DAY_SHORT.format(asDate(day))}, ${localTime(ts)}`;
+}
+
+function renderDongle() {
+  if (!dongle) return;
+  const [key, look] = dongleCondition(dongle);
+
+  const state = document.getElementById("dongleState");
+  state.className = `dongle-state${look ? ` is-${look}` : ""}`;
+  state.textContent = S[key];
+  document.getElementById("dongleHint").textContent = S[`${key}Hint`] ?? "";
+
+  const facts = [];
+  if (dongle.seen_at) facts.push([S.dongleSeen, momentLabel(dongle.seen_at)]);
+  for (const [id, m] of Object.entries(dongle.meters)) {
+    if (m.failures > 0) facts.push([t("dongleFailures", { utility: S[id] ?? id }), num(m.failures)]);
+  }
+  const r = dongle.last_reset;
+  if (r) {
+    const result = { ok: S.dongleResetOk, failed: S.dongleResetFailed, expired: S.dongleResetExpired };
+    const parts = [
+      momentLabel(r.finished_at ?? r.requested_at),
+      r.source === "auto" ? S.dongleAuto : S.dongleManual,
+      result[r.status],
+    ];
+    // Names a tool such as usbreset or uhubctl, so it reads the same in any language.
+    if (r.method && r.method !== "none") parts.push(r.method);
+    facts.push([S.dongleLastReset, parts.join(" · ")]);
+  }
+  document.getElementById("dongleFacts").replaceChildren(
+    ...facts.map(([name, value]) => {
+      const row = document.createElement("div");
+      const dt = document.createElement("dt");
+      const dd = document.createElement("dd");
+      dt.textContent = name;
+      dd.textContent = value;
+      row.append(dt, dd);
+      return row;
+    }),
+  );
+
+  document.getElementById("dongleRestart").disabled = Boolean(dongle.active) || !dongle.online;
+  document.getElementById("dongle").hidden = false;
+
+  const warn = document.getElementById("dongleWarn");
+  warn.hidden = look !== "bad";
+  warn.textContent = S[key];
+}
+
+/** Refreshes the card, then keeps it fresh for as long as the page is in view. */
+async function loadDongle() {
+  if (!config.dongle) return;
+  clearTimeout(dongleTimer);
+  try {
+    dongle = await api("/api/dongle");
+    renderDongle();
+  } catch (err) {
+    // The charts matter more than this card, so a failure here stays quiet.
+    console.error(err);
+  }
+  clearTimeout(dongleTimer);
+  if (!document.hidden) dongleTimer = setTimeout(loadDongle, dongle?.active ? 5000 : 60000);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && dongle) loadDongle();
+});
+
+document.getElementById("dongleRestart").addEventListener("click", async (e) => {
+  if (!confirm(S.dongleConfirm)) return;
+  const note = document.getElementById("dongleNote");
+  note.textContent = "";
+  e.target.disabled = true;
+  try {
+    const res = await fetch("/api/dongle/restart", { method: "POST" });
+    if (!res.ok) note.textContent = res.status === 429 ? S.dongleTooSoon : S.dongleRefused;
+  } catch {
+    note.textContent = S.offline;
+  }
+  await loadDongle();
+  renderDongle(); // also when loading failed, so the button comes back
+});
+
 /* ---------------- utility switcher ---------------- */
 
 function renderUtilitySwitcher() {
@@ -750,6 +855,8 @@ document.getElementById("language").addEventListener("click", async () => {
   applyTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
   document.getElementById("language").textContent = next.toUpperCase();
   renderUtilitySwitcher();
+  document.getElementById("dongleNote").textContent = "";
+  renderDongle();
   await load();
 });
 
@@ -841,6 +948,10 @@ document.addEventListener("click", (e) => {
     calendarMonth = `${currentDay.slice(0, 7)}-01`;
     document.getElementById("dayField").textContent = DATE_FULL.format(asDate(currentDay));
 
+    // Not awaited, and started before the charts: when those are missing, this
+    // card is the one that says why.
+    utility = chosen;
+    loadDongle();
     await switchUtility(chosen);
   } catch (err) {
     console.error(err);
