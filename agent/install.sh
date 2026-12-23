@@ -35,7 +35,7 @@ if [ "${1:-}" = "--deps" ]; then
   say "Installing packages"
   apt-get update -qq
   apt-get install -y -qq rtl-sdr librtlsdr-dev libusb-1.0-0-dev libxml2-dev \
-    build-essential cmake pkg-config git curl python3
+    build-essential cmake pkg-config git curl python3 usbutils uhubctl
 
   say "Keeping the kernel DVB driver off the dongle"
   # The stick presents itself as a TV tuner, and that driver grabs it at boot.
@@ -127,6 +127,7 @@ cat <<'NEXT'
      /opt/home-utilities/bin/read-meter.sh water
      systemctl enable --now home-utilities-read@water.timer
      systemctl enable --now home-utilities-report.timer
+     systemctl enable --now home-utilities-dongle.timer
 
    Progress goes to /var/log/home-utilities.log
 NEXT
